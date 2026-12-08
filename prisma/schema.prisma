@@ -1,0 +1,87 @@
+// True Pioneer — Prisma schema (SQLite for the hackathon MVP)
+// Models follow the PRD data model (true-pioneer-prd.md §5).
+// DATABASE_URL comes from .env.local for the app and .env for the Prisma CLI.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x", "rhel-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  piUid         String   @id
+  username      String
+  kycStatus     String   @default("unverified") // unverified | verified
+  kycSource     String? // self_attestation (Phase 0 spike 2: Pi /me exposes no KYC status)
+  kycVerifiedAt DateTime?
+  xp            Int      @default(0)
+  totalEarnedPi Float    @default(0)
+  tasksCompleted Int     @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  submissions Submission[]
+  payments    Payment[]
+  xpEvents    XpEvent[]
+}
+
+model Task {
+  id           String   @id @default(cuid())
+  title        String
+  type         String // categorisation | moderation | survey
+  instructions String
+  payload      String // JSON text: image URL + labels / text to moderate / survey questions
+  goldAnswer   String? // JSON text; known correct answer for auto-verified types
+  rewardPi     Float
+  xpReward     Int
+  minXp        Int      @default(0)
+  slots        Int      @default(1)
+  status       String   @default("active") // active | closed
+  createdAt    DateTime @default(now())
+
+  submissions Submission[]
+}
+
+model Submission {
+  id           String    @id @default(cuid())
+  user         User      @relation(fields: [userPiUid], references: [piUid])
+  userPiUid    String
+  task         Task      @relation(fields: [taskId], references: [id])
+  taskId       String
+  answer       String // JSON text
+  status       String    @default("pending") // pending | approved | rejected
+  rejectReason String?
+  createdAt    DateTime  @default(now())
+  reviewedAt   DateTime?
+
+  payment Payment?
+}
+
+model Payment {
+  id           String   @id @default(cuid())
+  submission   Submission @relation(fields: [submissionId], references: [id])
+  submissionId String   @unique
+  user         User     @relation(fields: [userPiUid], references: [piUid])
+  userPiUid    String
+  piPaymentId  String?  @unique // PaymentDTO identifier from the Pi Platform API
+  amountPi     Float
+  status       String   @default("created") // created | completed | failed
+  txid         String?
+  error        String? // last failure reason, for reconciliation (Phase 4)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model XpEvent {
+  id           String   @id @default(cuid())
+  user         User     @relation(fields: [userPiUid], references: [piUid])
+  userPiUid    String
+  submissionId String?
+  amount       Int
+  balanceAfter Int
+  createdAt    DateTime @default(now())
+}
