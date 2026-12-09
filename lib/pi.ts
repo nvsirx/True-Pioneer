@@ -20,16 +20,23 @@ export async function verifyPiAccessToken(
   accessToken: string
 ): Promise<PiMeUser | null> {
   try {
+    // Hard timeout: a stalled call to Pi must never hang the sign-in
+    // route (and with it the "Connecting..." state in Pi Browser).
     const res = await fetch(`${PI_API_BASE}/me`, {
       headers: { Authorization: `Bearer ${accessToken}` },
       cache: "no-store",
+      signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      console.error(`[pi] /me verification rejected: HTTP ${res.status}`);
+      return null;
+    }
 
     const data = (await res.json()) as { uid?: string; username?: string };
     if (!data.uid) return null;
     return { uid: data.uid, username: data.username ?? "" };
-  } catch {
+  } catch (err) {
+    console.error("[pi] /me verification failed:", err);
     return null;
   }
 }

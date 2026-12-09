@@ -139,6 +139,21 @@ export async function recoverIncompletePayments(): Promise<{
   completed: number;
   cancelled: number;
 }> {
+  // Overall cap: the SDK's HTTP client has no default timeout, and this
+  // runs at sign-in — it must finish or give up, never hang the login.
+  const timeout = new Promise<null>((resolve) =>
+    setTimeout(() => resolve(null), 25000)
+  );
+  const work = recoverIncompletePaymentsInner().catch(() => null);
+  const result = await Promise.race([work, timeout]);
+  return result ?? { checked: 0, completed: 0, cancelled: 0 };
+}
+
+async function recoverIncompletePaymentsInner(): Promise<{
+  checked: number;
+  completed: number;
+  cancelled: number;
+}> {
   const result = { checked: 0, completed: 0, cancelled: 0 };
   if (!isPiPaymentsConfigured()) return result;
 

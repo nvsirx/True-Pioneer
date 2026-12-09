@@ -1,6 +1,12 @@
 "use client";
 
-import { useEffect, useState, useCallback, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useState,
+  useCallback,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
 
@@ -11,6 +17,13 @@ const subscribe = () => () => {};
 const getPiSnapshot = () =>
   typeof window !== "undefined" && typeof window.Pi !== "undefined";
 const getServerSnapshot = () => false;
+
+// Sandbox/Testnet flag. NEXT_PUBLIC_ vars are inlined at BUILD time, so
+// this evaluates from the Vercel build environment — changing it needs a
+// redeploy. Anything except the exact string "false" keeps sandbox on,
+// so a missing variable can never silently switch the app to mainnet
+// config inside the Pi Browser Sandbox.
+const SANDBOX = process.env.NEXT_PUBLIC_PI_SANDBOX !== "false";
 
 export default function Home() {
   const router = useRouter();
@@ -35,50 +48,91 @@ export default function Home() {
     };
   }, [router]);
 
+  // Non-blocking by design: this callback only logs. Server-side
+  // completion/cancellation of incomplete payments happens in
+  // /api/pi/verify AFTER the sign-in response (Next.js after()), so an
+  // incomplete payment can never stall authentication.
   const onIncompletePaymentFound = useCallback((payment: PiPayment) => {
-    console.log("onIncompletePaymentFound", payment);
-    // TODO: Send payment.identifier to your backend to complete/cancel it
+    console.log("[pi] onIncompletePaymentFound", payment);
+  }, []);
+
+  // Pi.init() must complete before Pi.authenticate() is called, or the
+  // auth call can hang. The SDK's init is synchronous, so the guarantee
+  // is structural: a ref-guarded ensure function runs it exactly once,
+  // eagerly on mount and again (as a no-op check) inside the login
+  // handler immediately before authenticate.
+  const piInitRef = useRef(false);
+  const ensurePiInit = useCallback((): boolean => {
+    if (piInitRef.current) return true;
+    if (typeof window === "undefined" || !window.Pi) return false;
+    try {
+      window.Pi.init({ version: "2.0", sandbox: SANDBOX });
+      piInitRef.current = true;
+      console.log("[pi] SDK initialized, sandbox =", SANDBOX);
+      return true;
+    } catch (error) {
+      console.error("[pi] SDK init failed:", error);
+      return false;
+    }
   }, []);
 
   useEffect(() => {
-    if (window.Pi) {
-      try {
-        window.Pi.init({
-          version: "2.0",
-          sandbox: process.env.NEXT_PUBLIC_PI_SANDBOX !== "false",
-        });
-      } catch (error) {
-        console.error("Pi SDK init failed:", error);
-      }
-    }
-  }, []);
+    if (isPiBrowser) ensurePiInit();
+  }, [isPiBrowser, ensurePiInit]);
 
   const handleLogin = async () => {
     if (!window.Pi) return;
 
+    // Guarantee init completed before authenticate (see ensurePiInit).
+    if (!ensurePiInit()) {
+      setAuthError("Pi SDK failed to initialize. Please reload the app.");
+      return;
+    }
+
     setIsAuthenticating(true);
     setAuthError(null);
     try {
+      console.log("[auth] step 1: calling Pi.authenticate");
       const authResult: PiAuthResult = await window.Pi.authenticate(
         ["username", "payments"],
         onIncompletePaymentFound
       );
-
-      console.log("authResult", authResult);
+      console.log("[auth] step 1 ok: token received for", authResult.user?.username);
 
       // Phase 1: verify the token on our server (Pi /me is the source of
       // truth) and start the session cookie before entering the app.
-      const res = await fetch("/api/pi/verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accessToken: authResult.accessToken }),
-      });
-      if (!res.ok) throw new Error("Server verification failed");
+      // 15s client timeout: a stalled serverless function must surface an
+      // error here, never an endless "Connecting..." state.
+      console.log("[auth] step 2: posting token to /api/pi/verify");
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      let res: Response;
+      try {
+        res = await fetch("/api/pi/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ accessToken: authResult.accessToken }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          step?: string;
+        };
+        throw new Error(`Server verification failed (step: ${data.step ?? res.status})`);
+      }
+      console.log("[auth] step 2 ok: session started");
 
       router.push("/verify");
     } catch (error) {
       console.error("Pi authentication failed:", error);
-      setAuthError("Login failed. Please try again inside Pi Browser.");
+      setAuthError(
+        error instanceof DOMException && error.name === "AbortError"
+          ? "The server took too long to respond. Please try again."
+          : "Login failed. Please try again inside Pi Browser."
+      );
       setIsAuthenticating(false);
     }
   };
