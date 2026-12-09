@@ -35,6 +35,39 @@ export default function Home() {
   const [isAuthenticating, setIsAuthenticating] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
+  // --- Login diagnostics (added 9 Dec 2026 for the "Connecting..." hang).
+  // A watchdog reveals the panel if sign-in takes more than 5 seconds;
+  // a global error listener captures anything unhandled on the page.
+  const [showDebug, setShowDebug] = useState(false);
+  const [debugErrors, setDebugErrors] = useState<string[]>([]);
+  const pageUrl = useSyncExternalStore(
+    subscribe,
+    () => window.location.href,
+    () => ""
+  );
+
+  useEffect(() => {
+    const onError = (event: ErrorEvent) => {
+      const message = event.message || "Unknown window error";
+      console.error("[debug] window error:", message);
+      setDebugErrors((prev) => [...prev.slice(-4), message]);
+    };
+    const onRejection = (event: PromiseRejectionEvent) => {
+      const message =
+        event.reason instanceof Error
+          ? event.reason.message
+          : String(event.reason);
+      console.error("[debug] unhandled rejection:", message);
+      setDebugErrors((prev) => [...prev.slice(-4), `Unhandled: ${message}`]);
+    };
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onRejection);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onRejection);
+    };
+  }, []);
+
   // Already signed in? Go straight to the KYC gate / verified home.
   useEffect(() => {
     let active = true;
@@ -91,13 +124,20 @@ export default function Home() {
 
     setIsAuthenticating(true);
     setAuthError(null);
+    setShowDebug(false);
+    // Watchdog: if sign-in has not finished in 5 seconds, surface the
+    // diagnostics panel instead of an unexplained "Connecting...".
+    const watchdog = setTimeout(() => setShowDebug(true), 5000);
     try {
-      console.log("[auth] step 1: calling Pi.authenticate");
+      console.log("[auth] BEFORE Pi.authenticate");
       const authResult: PiAuthResult = await window.Pi.authenticate(
         ["username", "payments"],
         onIncompletePaymentFound
       );
-      console.log("[auth] step 1 ok: token received for", authResult.user?.username);
+      console.log(
+        "[auth] AFTER Pi.authenticate — resolved for",
+        authResult.user?.username
+      );
 
       // Phase 1: verify the token on our server (Pi /me is the source of
       // truth) and start the session cookie before entering the app.
@@ -134,6 +174,9 @@ export default function Home() {
           : "Login failed. Please try again inside Pi Browser."
       );
       setIsAuthenticating(false);
+      setShowDebug(true);
+    } finally {
+      clearTimeout(watchdog);
     }
   };
 
@@ -170,6 +213,35 @@ export default function Home() {
               </motion.button>
               {authError && (
                 <p className="mt-6 text-sm text-red-300">{authError}</p>
+              )}
+              {showDebug && (
+                <div className="mx-auto mt-6 max-w-md rounded-2xl border border-amber-500/40 bg-amber-500/10 p-5 text-left font-mono text-xs leading-relaxed text-amber-100">
+                  <p className="mb-2 font-bold">🔧 Login diagnostics</p>
+                  <p>
+                    Pi SDK (window.Pi):{" "}
+                    {isPiBrowser ? "object — loaded" : "undefined — NOT loaded"}
+                  </p>
+                  <p>Sandbox mode: {String(SANDBOX)}</p>
+                  <p className="break-all">Page URL: {pageUrl || "…"}</p>
+                  <p>
+                    Errors caught:{" "}
+                    {debugErrors.length === 0
+                      ? "none"
+                      : debugErrors.join(" | ")}
+                  </p>
+                  <p className="mt-3 font-sans text-sm">
+                    If this hangs, tap here to open the debug endpoint and
+                    share what it shows:{" "}
+                    <a
+                      href="/api/debug"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-semibold text-amber-300 underline"
+                    >
+                      /api/debug
+                    </a>
+                  </p>
+                </div>
               )}
             </>
           ) : (
